@@ -1,8 +1,6 @@
-"""One domain-limited detached proof. This job never fetches a build or runs candidate code."""
+"""Return one public proof. No queue, network requests or access to pack files."""
 import base64
-import datetime
 import hashlib
-import http.client
 import json
 import os
 import re
@@ -11,7 +9,7 @@ import sys
 import time
 
 DOMAIN = b"NextGen/gameplay-patch/v1\0"
-MAX_RESPONSE = 512 * 1024
+REPO = "7-Days-To-Die-Next-Gen/pack-signing"
 
 
 def require(condition):
@@ -25,44 +23,19 @@ def field(name, pattern):
     return text
 
 
-def api(path, body=None):
-    # Fixed authority, no proxies, redirects, dynamic commands, tracing or response logs.
-    connection = http.client.HTTPSConnection("api.github.com", timeout=15)
-    try:
-        connection.request("GET" if body is None else "POST", "/repos/" + path,
-                           None if body is None else json.dumps({"body": body}), {
-                               "User-Agent": "NextGen-Patch",
-                               "Accept": "application/vnd.github+json",
-                               "Content-Type": "application/json",
-                               "Authorization": "Bearer " + os.environ["QUEUE_ISSUES_TOKEN"],
-                           })
-        response = connection.getresponse()
-        require(response.status == (200 if body is None else 201))
-        raw = response.read(MAX_RESPONSE + 1)
-        require(len(raw) <= MAX_RESPONSE)
-        return json.loads(raw)
-    finally:
-        connection.close()
-
-
-def latest(repo, issue, author):
-    metadata = api(repo)
-    require(metadata["private"] is True and metadata["full_name"] == repo)
-    ticket = api(issue)
-    require(ticket["state"] == "open" and ticket["locked"] is True and
-            "pull_request" not in ticket and ticket["comments"] > 0)
-    # A new comment from the configured author is required each time. Edits and
-    # bot replies never count. Never put a digest or a label in the public dispatch.
-    replies = api(issue + "/comments?per_page=1&page=" + str(int(ticket["comments"])))
-    require(len(replies) == 1)
-    item = replies[0]
-    require(str(item["user"]["id"]) == author and item["created_at"] == item["updated_at"])
-    sent = datetime.datetime.strptime(item["created_at"], "%Y-%m-%dT%H:%M:%SZ")
-    age = time.time() - sent.replace(tzinfo=datetime.timezone.utc).timestamp()
-    require(0 <= age < 600)
-    match = re.fullmatch(r"modsync-patch-v1 ([a-f0-9]{64})", item["body"])
-    require(match is not None)
-    return int(item["id"]), bytes.fromhex(match[1])
+def request(event, now):
+    actor = field("PATCH_CALLER_ID", r"[1-9][0-9]{0,19}")
+    require(os.environ["GITHUB_EVENT_NAME"] == "repository_dispatch" and
+            os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main" and
+            os.environ["GITHUB_REF_PROTECTED"] == "true" and os.environ["GITHUB_RUN_ATTEMPT"] == "1" and
+            os.environ["GITHUB_ACTOR_ID"] == actor and os.environ.get("RUNNER_DEBUG") != "1")
+    require(event["action"] == "patch-ready" and event["repository"]["full_name"] == REPO and
+            event["repository"]["private"] is False and str(event["sender"]["id"]) == actor)
+    payload = event["client_payload"]
+    require(type(payload) is dict and set(payload) == {"digest", "issued"})
+    require(type(payload["issued"]) is int and 0 <= now - payload["issued"] < 600)
+    require(type(payload["digest"]) is str and re.fullmatch(r"[a-f0-9]{64}", payload["digest"]))
+    return bytes.fromhex(payload["digest"])
 
 
 def prove(digest, pem, pin):
@@ -88,19 +61,18 @@ def prove(digest, pem, pin):
 
 
 def main():
-    repo = field("QUEUE_REPOSITORY", r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
-    issue = repo + "/issues/" + field("QUEUE_ISSUE", r"[1-9][0-9]{0,14}")
-    author = field("REQUEST_AUTHOR_ID", r"[1-9][0-9]{0,19}")
+    with open(os.environ["GITHUB_EVENT_PATH"], "rb") as source:
+        event = json.loads(source.read(256 * 1024 + 1))
+    digest = request(event, time.time())
     pin = field("RELEASE_MODULUS_SHA256", r"[a-f0-9]{64}")
-    request, digest = latest(repo, issue, author)
     proof = prove(digest, os.environ["RELEASE_SIGNING_PEM"].encode("ascii"), pin)
-    require(latest(repo, issue, author) == (request, digest))
-    reply = f"modsync-proof-v1 {request} {digest.hex()} {proof}"
-    require(api(issue + "/comments", reply)["body"] == reply)
+    require(request(event, time.time()) == digest)
+    # This one line is intentionally public. It conveys no publication authority.
+    print(f"modsync-dispatch-v1 {digest.hex()} {proof}", flush=True)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        sys.exit("Patch confirmation stopped. Check the private queue and signing policy.")
+        sys.exit("Patch confirmation stopped. Check the protected branch, event and signer configuration.")

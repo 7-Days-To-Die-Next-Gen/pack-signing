@@ -2,8 +2,7 @@ name: Confirm one gameplay patch
 on:
   repository_dispatch:
     types: [patch-ready]
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: patch-signing
   cancel-in-progress: false
@@ -19,19 +18,21 @@ jobs:
     timeout-minutes: 3
     environment: pack-signing
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Confirm the latest private request
+      - name: Read the reviewed helper from the exact public SHA-256 commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          git init --quiet --object-format=sha256
+          git fetch --no-tags --depth=1 https://github.com/7-Days-To-Die-Next-Gen/pack-signing.git refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git show "$GITHUB_SHA:confirm.py" > confirm.py
+          echo '230fceeb20c45f33fd15ce1d1e888246f1ab7f0eca23ceab82f117eebbdc6341  confirm.py' | sha256sum --check --strict -
+      - name: Return only a public gameplay proof
         if: runner.debug != '1'
         shell: bash
         env:
-          QUEUE_REPOSITORY: ${{ secrets.QUEUE_REPOSITORY }}
-          QUEUE_ISSUE: ${{ secrets.QUEUE_ISSUE }}
-          REQUEST_AUTHOR_ID: ${{ secrets.REQUEST_AUTHOR_ID }}
-          QUEUE_ISSUES_TOKEN: ${{ secrets.QUEUE_ISSUES_TOKEN }}
+          PATCH_CALLER_ID: ${{ vars.PATCH_CALLER_ID }}
           RELEASE_MODULUS_SHA256: ${{ secrets.RELEASE_MODULUS_SHA256 }}
           RELEASE_SIGNING_PEM: ${{ secrets.RELEASE_SIGNING_PEM }}
         run: |
